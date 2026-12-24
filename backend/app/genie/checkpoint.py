@@ -17,6 +17,8 @@ async def postgres_checkpointer():
         min_size=1,
         max_size=10,
         open=False,
+        # Hosted databases such as Neon drop idle connections; test each one before using it.
+        check=AsyncConnectionPool.check_connection,
         kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": 0},
     )
     await pool.open(wait=True, timeout=15)

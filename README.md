@@ -6,6 +6,9 @@ Order food from any AI assistant, over MCP. Three pieces, one codebase:
 2. **Twiggy MCP server** at `/mcp`: remote (Streamable HTTP), one bearer token per user, eight typed tools.
 3. **Genie**, Twiggy's web agent (LangGraph + OpenAI `gpt-4o-mini`), which orders through the same MCP tools.
 
+**Live app:** https://twiggy-genie-dtem.onrender.com · **MCP endpoint:** `https://twiggy-genie-dtem.onrender.com/mcp`
+On Render's free plan the first request after a quiet period can take about a minute.
+
 ```mermaid
 flowchart LR
   web[React app] -->|SSE chat, REST| api[FastAPI]
@@ -47,12 +50,24 @@ npm run dev                     # http://localhost:5173, proxies /api and /mcp
 
 Use `python run.py` rather than calling `uvicorn` directly: on Windows it selects the event loop the Postgres driver needs.
 
+## Deploy (Render + Neon)
+
+1. Create a Neon project and copy the connection string with **connection pooling off**.
+2. Create a Render **Web Service** from this repo with the **Docker** runtime, in the region nearest the database.
+3. Set these environment variables:
+   - `DATABASE_URL`: the Neon string with `postgresql://` changed to `postgresql+asyncpg://` and everything from `?` removed
+   - `PGSSLMODE`: `require`
+   - `OPENAI_API_KEY`: your key
+4. Set the health check path to `/api/health` and deploy. Migrations and seeding run on startup.
+
+The order simulator stops querying when no order is in progress, so Neon can suspend while the app is unused.
+
 ## Get a test token
 
 The automated tests use this endpoint. Each call creates a fresh user with that profile.
 
 ```bash
-curl -s -X POST http://localhost:8000/api/eval/token \
+curl -s -X POST https://twiggy-genie-dtem.onrender.com/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 # {"token":"twg_..."}
@@ -61,7 +76,7 @@ curl -s -X POST http://localhost:8000/api/eval/token \
 PowerShell:
 
 ```powershell
-(Invoke-RestMethod -Method Post http://localhost:8000/api/eval/token -ContentType application/json `
+(Invoke-RestMethod -Method Post https://twiggy-genie-dtem.onrender.com/api/eval/token -ContentType application/json `
   -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}').token
 ```
 
@@ -69,12 +84,12 @@ PowerShell:
 
 ## Connect an MCP client
 
-Endpoint: `http://localhost:8000/mcp`, header `Authorization: Bearer <token>`.
+Endpoint: `https://twiggy-genie-dtem.onrender.com/mcp` (locally `http://localhost:8000/mcp`), header `Authorization: Bearer <token>`. A token only works on the server that issued it.
 
 **Cursor** (`.cursor/mcp.json`):
 
 ```json
-{ "mcpServers": { "twiggy": { "url": "http://localhost:8000/mcp",
+{ "mcpServers": { "twiggy": { "url": "https://twiggy-genie-dtem.onrender.com/mcp",
   "headers": { "Authorization": "Bearer twg_..." } } } }
 ```
 
@@ -82,7 +97,7 @@ Endpoint: `http://localhost:8000/mcp`, header `Authorization: Bearer <token>`.
 
 ```json
 { "mcpServers": { "twiggy": { "command": "npx",
-  "args": ["-y", "mcp-remote", "http://localhost:8000/mcp", "--header", "Authorization:${TWIGGY_AUTH}"],
+  "args": ["-y", "mcp-remote", "https://twiggy-genie-dtem.onrender.com/mcp", "--header", "Authorization:${TWIGGY_AUTH}"],
   "env": { "TWIGGY_AUTH": "Bearer twg_..." } } } }
 ```
 

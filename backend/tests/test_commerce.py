@@ -6,7 +6,7 @@ from sqlalchemy import select, update
 
 from app.db import transaction
 from app.models import Confirmation, Dish, Order, Restaurant
-from app.services import cart, catalog, orders
+from app.services import cart, catalog, orders, wakeup
 from app.services.errors import DomainError
 
 
@@ -230,6 +230,17 @@ async def test_simulator_walks_the_lifecycle(make_user):
     async with transaction() as session:
         final = await orders.track_order(session, user, placed["order_id"])
     assert [e["status"] for e in final["timeline"]] == list(orders.LIFECYCLE)
+
+
+async def test_placing_an_order_wakes_an_idle_simulator(make_user):
+    user, _ = await user_with_cart(make_user)
+    confirmation_id = (await preview(user))["confirmation_id"]
+    wakeup.reset()
+    sleeper = asyncio.create_task(wakeup.sleep(30))
+    await place(user, confirmation_id)
+    await asyncio.wait_for(sleeper, 2)
+    async with transaction() as session:
+        assert await orders.has_moving_orders(session)
 
 
 async def test_cancel_is_only_allowed_before_preparing(make_user):

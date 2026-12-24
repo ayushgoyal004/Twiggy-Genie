@@ -1,6 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -22,8 +23,8 @@ class Settings(BaseSettings):
     price_cached_input_per_m: float = 0.075
     price_output_per_m: float = 0.60
 
-    # Where Genie reaches its own MCP server.
-    mcp_internal_url: str = "http://127.0.0.1:8000/mcp"
+    # Where Genie reaches its own MCP server. Empty means this process, on `port`.
+    mcp_internal_url: str = ""
     port: int = 8000
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
@@ -42,6 +43,13 @@ class Settings(BaseSettings):
 
     data_dir: str = str(ROOT_DIR / "data")
     frontend_dist: str = str(ROOT_DIR / "frontend" / "dist")
+
+    @model_validator(mode="after")
+    def _default_mcp_url(self):
+        # Hosts such as Render choose the port, so the address must follow it.
+        if not self.mcp_internal_url:
+            self.mcp_internal_url = f"http://127.0.0.1:{self.port}/mcp"
+        return self
 
 
 @lru_cache

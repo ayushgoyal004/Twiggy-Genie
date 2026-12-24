@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.models import CartItem, Confirmation, Order, OrderEvent, Restaurant, User
 from app.services import cart as cart_service
-from app.services import eta
+from app.services import eta, wakeup
 from app.services.errors import DomainError
 
 PLACED = "PLACED"
@@ -180,6 +180,7 @@ async def place_order(
     )
     session.add(order)
     await session.flush()
+    wakeup.wake_after_commit(session)
     session.add(OrderEvent(order_id=order.id, user_id=user.id, status=PLACED))
     await cart_service.clear_cart(session, user)
     return await order_view(session, order)
@@ -253,6 +254,11 @@ async def list_orders(session: AsyncSession, user: User, limit: int = 20) -> lis
         )
     ).all()
     return [await order_view(session, o) for o in orders]
+
+
+async def has_moving_orders(session: AsyncSession) -> bool:
+    stmt = select(Order.id).where(Order.next_transition_at.is_not(None)).limit(1)
+    return await session.scalar(stmt) is not None
 
 
 async def advance_due_orders(session: AsyncSession) -> int:
