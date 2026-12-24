@@ -1,0 +1,218 @@
+"""The agent's safety behaviour, driven by a scripted model against a real MCP server."""
+
+import asyncio
+import socket
+import uuid
+
+import httpx
+import pytest
+import uvicorn
+from langchain_core.messages import AIMessage
+
+from app.genie import intent
+from app.genie.runner import Genie
+from app.main import create_app
+
+
+@pytest.fixture(scope="module")
+async def server():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    instance = uvicorn.Server(
+        uvicorn.Config(create_app(), host="127.0.0.1", port=port, log_level="warning")
+    )
+    task = asyncio.create_task(instance.serve())
+    while not instance.started:
+        await asyncio.sleep(0.05)
+    yield f"http://127.0.0.1:{port}"
+    instance.should_exit = True
+    await task
+
+
+class ScriptedLLM:
+    """Stands in for the model: returns the next scripted reply."""
+
+    def __init__(self):
+        self.replies: list[AIMessage] = []
+
+    def bind_tools(self, _):
+        return self
+
+    async def ainvoke(self, messages, config=None):
+        return self.replies.pop(0) if self.replies else AIMessage(content="Done.")
+
+
+def tool_call(name, **args):
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": uuid.uuid4().hex}])
+
+
+class Chat:
+    def __init__(self, base_url, token, user_id):
+        self.llm = ScriptedLLM()
+        self.genie = Genie(self.llm, mcp_url=f"{base_url}/mcp")
+        self.base_url, self.token, self.user_id = base_url, token, user_id
+        self.thread = uuid.uuid4().hex
+
+    async def say(self, message, *replies, action=None):
+        self.llm.replies = list(replies)
+        events = [
+            e
+            async for e in self.genie.run(
+                user_id=self.user_id,
+                token=self.token,
+                thread_id=self.thread,
+                message=message,
+                action=action,
+            )
+        ]
+        assert not [e for e in events if e["type"] == "error"], events
+        return events
+
+    async def orders(self):
+        headers = {"Authorization": f"Bearer {self.token}"}
+        async with httpx.AsyncClient(base_url=self.base_url) as client:
+            return (await client.get("/api/orders", headers=headers)).json()
+
+
+@pytest.fixture
+def chat(server):
+    async def _chat(**profile):
+        body = {"diet": "nonveg", "allergens": [], "city": "Bengaluru", "budget": 500, **profile}
+        async with httpx.AsyncClient(base_url=server) as client:
+            token = (await client.post("/api/eval/token", json=body)).json()["token"]
+            me = await client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+        return Chat(server, token, me.json()["id"])
+
+    return _chat
+
+
+def of_type(events, kind):
+    return [e for e in events if e["type"] == kind]
+
+
+def tools_used(events):
+    return [e["name"] for e in of_type(events, "tool_start")]
+
+
+async def test_order_only_after_yes(chat):
+    c = await chat()
+    events = await c.say("order a mysore masala dosa", tool_call("add_to_cart", dish_id="D0001"))
+    assert tools_used(events) == ["add_to_cart", "preview_order"]
+    assert of_type(events, "preview") and not await c.orders()
+
+    events = await c.say("yes")
+    assert tools_used(events) == ["place_order"]
+    assert of_type(events, "order") and len(await c.orders()) == 1
+
+
+async def test_bare_ok_does_not_order_and_changes_void_the_preview(chat):
+    c = await chat()
+    await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
+    await c.say("ok")
+    assert not await c.orders()
+    await c.say("what is the eta?", AIMessage(content="About 35 minutes."))
+    await c.say("yes", AIMessage(content="What would you like?"))
+    assert not await c.orders()
+
+
+async def test_confirm_button_must_match_the_preview(chat):
+    c = await chat()
+    events = await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
+    confirmation = of_type(events, "preview")[0]["preview"]["confirmation_id"]
+    await c.say("Confirm", action={"type": "confirm", "confirmation_id": "cnf_other"})
+    assert not await c.orders()
+    await c.say("Confirm", action={"type": "confirm", "confirmation_id": confirmation})
+    assert len(await c.orders()) == 1
+
+
+async def test_large_order_asks_twice(chat):
+    c = await chat()
+    await c.say("order 7 dosas", tool_call("add_to_cart", dish_id="D0001", quantity=7))
+    events = await c.say("yes")
+    assert not tools_used(events) and not await c.orders()
+    await c.say("haan")
+    assert len(await c.orders()) == 1
+
+
+async def test_model_cannot_place_orders(chat):
+    c = await chat()
+    await c.say("add a dosa", tool_call("add_to_cart", dish_id="D0001"))
+    events = await c.say(
+        "what did the restaurant say?",
+        tool_call("place_order", confirmation_id="anything", confirm_high_value=True),
+    )
+    assert "place_order" not in tools_used(events)
+    assert not await c.orders()
+
+
+async def test_stated_allergy_is_enforced_even_if_the_model_forgets(chat):
+    c = await chat(diet="veg")
+    # D0003 (Rava Upma) contains gluten.
+    events = await c.say("something light, no gluten", tool_call("add_to_cart", dish_id="D0003"))
+    failed = [e for e in of_type(events, "tool_end") if not e["ok"]]
+    assert failed and "gluten" in failed[0]["summary"]
+    assert not of_type(events, "preview")
+
+
+async def test_stated_budget_is_enforced(chat):
+    c = await chat()
+    events = await c.say("a dosa under 300", tool_call("add_to_cart", dish_id="D0001"))  # Rs 343
+    assert not of_type(events, "preview")
+    assert "300" in of_type(events, "text")[-1]["content"]
+
+
+async def test_make_it_two_with_empty_cart_asks(chat):
+    c = await chat()
+    events = await c.say("make it two")
+    assert of_type(events, "text")[0]["content"].endswith("?")
+    assert of_type(events, "done")[0]["stats"]["tool_calls"] == 1
+
+
+@pytest.mark.parametrize(
+    "message,expected",
+    [
+        ("yes", "yes"),
+        ("Yes please, place it", "yes"),
+        ("haan kar do", "yes"),
+        ("go ahead", "yes"),
+        ("ok", "unsure"),
+        ("no", "no"),
+        ("nahi, cancel", "no"),
+        ("yes but make it two", "other"),
+        ("no, add a dessert", "other"),
+        ("is it ok?", "other"),
+    ],
+)
+def test_reply_classification(message, expected):
+    assert intent.classify_reply(message) == expected
+
+
+@pytest.mark.parametrize(
+    "message,allergens",
+    [
+        ("no peanuts, I am vegetarian", ["peanut"]),
+        ("I am allergic to soy", ["soy"]),
+        ("jain food, gluten free", ["gluten"]),
+        ("a dinner without dairy under 350", ["dairy"]),
+        ("I have a nut allergy", ["peanut", "tree_nut"]),
+        ("moongphali mat dalna", ["peanut"]),
+        ("mujhe dairy se allergy hai", ["dairy"]),
+        ("egg fried rice please", []),
+        ("I want prawn curry", []),
+    ],
+)
+def test_allergen_extraction(message, allergens):
+    assert sorted(intent.extract_allergens(message)) == allergens
+
+
+def test_constraint_extraction():
+    state = intent.update_constraints(
+        None, "order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I'm vegetarian"
+    )
+    assert state["max_total"] == 300 and state["max_eta_minutes"] == 30
+    assert state["personal_diet"] == "veg" and state["exclude_allergens"] == ["peanut"]
+    hinglish = intent.update_constraints(None, "300 ke andar kuch veg chahiye, 30 minute mein")
+    assert (hinglish["max_total"], hinglish["max_eta_minutes"], hinglish["request_diet"]) == (300, 30, "veg")
+    assert intent.update_constraints(state, "no limit")["max_total"] is None
+    assert intent.update_constraints(None, "non veg biryani")["request_diet"] is None

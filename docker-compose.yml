@@ -1,0 +1,38 @@
+name: twiggy-genie
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: twiggy
+      POSTGRES_PASSWORD: twiggy
+      POSTGRES_DB: twiggy
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U twiggy -d twiggy"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+asyncpg://twiggy:twiggy@db:5432/twiggy
+      DATA_DIR: /app/data
+      FRONTEND_DIST: /app/frontend/dist
+      PORT: "8000"
+      MCP_INTERNAL_URL: http://127.0.0.1:8000/mcp
+    ports:
+      - "8000:8000"
+
+volumes:
+  pgdata:
