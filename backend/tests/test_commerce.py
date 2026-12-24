@@ -178,6 +178,13 @@ async def test_search_respects_price_spice_and_eta(make_user):
     assert all(d["price"] <= 300 and d["spice_level"] >= 3 and d["eta_minutes"] <= 30 for d in dishes)
 
 
+async def test_meal_words_do_not_empty_the_search(make_user):
+    user = await make_user(diet="veg", allergens=["dairy"])
+    async with transaction() as session:
+        result = await catalog.search(session, user, query="vegetarian dinner without dairy", max_price=350)
+    assert result["restaurants"]
+
+
 async def test_search_explains_why_nothing_is_safe(make_user):
     user = await make_user(allergens=["shellfish"], city="Chennai")
     async with transaction() as session:

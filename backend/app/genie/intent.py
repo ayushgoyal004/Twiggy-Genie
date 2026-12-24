@@ -62,7 +62,9 @@ _MONEY = r"(?:₹\s*|rs\.?\s*|inr\s*|rupees\s*)?"
 _NOT_MONEY = r"(?!\s*(?:min|mins|minute|km|\d))"
 
 _BUDGET_PATTERNS = (
-    rf"(?:under|below|within|less than|upto|up to|not more than|max(?:imum)?(?: of)?|budget(?: is| of)?|<=?)\s*{_MONEY}(\d{{2,6}}){_NOT_MONEY}",
+    rf"(?:under|below|within|less than|upto|up to|not more than|max(?:imum)?(?: of)?|<=?)\s*{_MONEY}(\d{{2,6}}){_NOT_MONEY}",
+    rf"(?:budget|limit)(?:\s*(?:is|of|to|now|=|:|should be|will be))*\s*{_MONEY}(\d{{2,6}}){_NOT_MONEY}",
+    rf"(?:raise|increase|extend|bump|change|set)(?: (?:it|my|the|budget|limit|up))* to\s*{_MONEY}(\d{{2,6}}){_NOT_MONEY}",
     rf"(\d{{2,6}})\s*(?:rupees|rupaye|rs\.?|₹|/-)?\s*(?:ke andar|ke under|se kam|se niche|tak\b)",
     rf"(?:ok|okay|fine|go ahead) (?:with|at)\s*{_MONEY}(\d{{2,6}}){_NOT_MONEY}",
     rf"{_MONEY}(\d{{2,6}})\s*(?:is (?:fine|ok|okay)|chalega|budget|or less)",
@@ -220,6 +222,22 @@ _MAKE_IT = re.compile(
 
 def is_bare_quantity_change(text: str) -> bool:
     return bool(_MAKE_IT.match(text.lower()))
+
+
+_LIMIT_WORDS = {
+    "new", "limit", "budget", "is", "my", "the", "now", "ok", "okay", "then", "set", "it", "to",
+    "raise", "increase", "extend", "bump", "change", "up", "please", "pls", "fine", "rs", "rupees",
+    "inr", "no", "of", "max", "maximum", "upto", "under", "below", "within", "chalega", "hai", "kar",
+    "do", "kardo", "rakho", "price", "any", "matter", "doesn't", "doesnt", "does", "not", "ignore",
+    "hata", "hatao", "sure", "yes", "haan", "and", "should", "be", "will", "tak", "ke", "andar",
+}
+
+
+def states_only_a_limit(text: str) -> bool:
+    """True for messages like "new limit is 600" or "no limit", which only change the budget."""
+    lowered = text.lower().replace("’", "'").replace(",", "")
+    states_limit = bool(_NO_LIMIT.search(lowered)) or any(re.search(p, lowered) for p in _BUDGET_PATTERNS)
+    return states_limit and all(t.isdigit() or t in _LIMIT_WORDS for t in _tokens(lowered))
 
 
 _HINGLISH = {

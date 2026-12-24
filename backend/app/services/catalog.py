@@ -25,7 +25,13 @@ CUISINES = (
 )
 
 _QUERY_SYNONYMS = {"biriyani": "biryani", "briyani": "biryani", "panner": "paneer"}
-_QUERY_FILLER = {"food", "dish", "dishes", "item", "items", "a", "an", "the", "some", "curry's"}
+_QUERY_FILLER = {
+    "food", "dish", "dishes", "item", "items", "a", "an", "the", "some", "curry's",
+    # Words that describe a meal but never appear in a dish name; other filters cover them.
+    "dinner", "lunch", "breakfast", "meal", "snack", "vegetarian", "healthy", "light", "something",
+    "spicy", "dairy", "free", "without", "cheap", "nice", "good", "tasty", "starter", "main",
+    "course", "option", "for", "with", "no", "any", "anything",
+}
 
 
 def _match_cuisine(value: str) -> Optional[str]:

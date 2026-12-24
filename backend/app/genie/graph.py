@@ -47,6 +47,7 @@ def new_turn() -> dict:
         "cached_tokens": 0,
         "output_tokens": 0,
         "cart_changed": False,
+        "cart": None,
         "preview": None,
         "preview_error": None,
         "order": None,
@@ -200,6 +201,12 @@ def build_graph(llm, checkpointer=None):
                 ok, cart = await call_tool(config, turn, "view_cart", {}, "intake-cart")
                 if ok and not cart["items"]:
                     update["route"] = "clarify"
+            elif intent.states_only_a_limit(text):
+                # "new limit is 600": the cart is unchanged, so show the preview under the new limit.
+                ok, cart = await call_tool(config, turn, "view_cart", {}, "intake-cart")
+                if ok and cart["items"]:
+                    turn["cart"] = cart
+                    update["route"] = "auto_preview"
         return update
 
     async def agent(state: GenieState, config: RunnableConfig):
@@ -237,7 +244,7 @@ def build_graph(llm, checkpointer=None):
                 args = inject_constraints(name, call["args"], constraints)
                 ok, data = await call_tool(config, turn, name, args, call_id)
             if ok and name == "add_to_cart":
-                turn.update(cart_changed=True, preview=None, preview_error=None)
+                turn.update(cart_changed=True, cart=data, preview=None, preview_error=None)
             if name == "preview_order":
                 turn["preview" if ok else "preview_error"] = data
             body = compact(name, data) if ok else {"error": data}
@@ -246,8 +253,11 @@ def build_graph(llm, checkpointer=None):
                 # Tell the model now, while it can still pick something that fits.
                 body = {
                     **body,
-                    "over_limit": f"Cart total ₹{data['total']} is above the user's ₹{limit} limit. Lower "
-                    "the quantity or swap to a cheaper dish. If the user's quantity cannot fit, say so.",
+                    "over_limit": f"The dish WAS added and is in the cart now. The cart total ₹{data['total']} "
+                    f"is above the user's ₹{limit} limit, so no preview can be shown yet. Either lower the "
+                    "quantity or swap to a cheaper dish, or keep it and say in one sentence what you "
+                    "added; the app then tells the user the total and asks for a new limit. Never say an "
+                    "item was not added when this result shows it was.",
                 }
             replies.append(
                 ToolMessage(content=json.dumps(body, ensure_ascii=False), tool_call_id=call_id, name=name)
@@ -260,7 +270,8 @@ def build_graph(llm, checkpointer=None):
         await run_preview(config, turn, state["constraints"])
         error = turn["preview_error"]
         if error and error.get("code") != "CART_EMPTY":
-            return {"turn": turn, "messages": [say(config, render.preview_failed_text(error, state["hinglish"]))]}
+            text = render.preview_failed_text(error, state["hinglish"], turn.get("cart"))
+            return {"turn": turn, "messages": [say(config, text)]}
         return {"turn": turn}
 
     async def present(state: GenieState, config: RunnableConfig):
@@ -365,7 +376,7 @@ def build_graph(llm, checkpointer=None):
     graph.add_conditional_edges(
         "intake",
         lambda s: s["route"],
-        ["agent", "place", "second_confirm", "reconfirm", "declined", "clarify", "stale"],
+        ["agent", "auto_preview", "place", "second_confirm", "reconfirm", "declined", "clarify", "stale"],
     )
     graph.add_conditional_edges("agent", after_agent, ["tools", "present", "auto_preview", END])
     graph.add_conditional_edges(

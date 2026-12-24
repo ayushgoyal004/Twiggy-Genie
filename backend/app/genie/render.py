@@ -83,14 +83,20 @@ def clarify_empty_cart_text(hinglish: bool) -> str:
     return "Your cart is empty. Which dish would you like two of?"
 
 
-def preview_failed_text(error: dict, hinglish: bool) -> str:
+def preview_failed_text(error: dict, hinglish: bool, cart: Optional[dict] = None) -> str:
     if error.get("code") == "OVER_BUDGET":
         total = error.get("details", {}).get("total")
         limit = error.get("details", {}).get("max_total")
+        items = ", ".join(f"{i['quantity']} × {i['name']}" for i in (cart or {}).get("items", []))
         if hinglish:
-            return f"Total ₹{total} hai, jo aapke ₹{limit} limit se zyada hai. Naya limit batao, ya item badlun?"
+            held = f"Cart mein hai: {items}. " if items else ""
+            return (
+                f"{held}Total ₹{total} hai, jo aapke ₹{limit} limit se zyada hai. Naya limit batao "
+                "(jaise 'limit 600' ya 'no limit'), ya kuch sasta dhoondhun?"
+            )
+        held = f"Your cart has {items}. " if items else ""
         return (
-            f"The total is ₹{total}, above your ₹{limit} limit. Tell me a new limit "
-            "(or say 'no limit'), or should I find something cheaper?"
+            f"{held}The total is ₹{total}, above your ₹{limit} limit. Tell me a new limit "
+            "(for example 'limit 600', or 'no limit'), or should I find something cheaper?"
         )
     return f"I can't prepare that order yet: {error.get('message', 'something went wrong')}"

@@ -162,6 +162,18 @@ async def test_stated_budget_is_enforced(chat):
     assert "300" in of_type(events, "text")[-1]["content"]
 
 
+async def test_raising_the_limit_shows_the_cart_again(chat):
+    c = await chat()
+    events = await c.say("a dosa under 300", tool_call("add_to_cart", dish_id="D0001"))  # Rs 343
+    over = of_type(events, "text")[-1]["content"]
+    assert "Mysore Masala Dosa" in over and "343" in over
+
+    events = await c.say("new limit is 600")
+    assert tools_used(events) == ["view_cart", "preview_order"]
+    assert of_type(events, "preview")[0]["preview"]["total"] == 343
+    assert len(await c.orders()) == 0
+
+
 async def test_make_it_two_with_empty_cart_asks(chat):
     c = await chat()
     events = await c.say("make it two")
@@ -215,4 +227,23 @@ def test_constraint_extraction():
     hinglish = intent.update_constraints(None, "300 ke andar kuch veg chahiye, 30 minute mein")
     assert (hinglish["max_total"], hinglish["max_eta_minutes"], hinglish["request_diet"]) == (300, 30, "veg")
     assert intent.update_constraints(state, "no limit")["max_total"] is None
+    for raised in ("new limit is 600", "limit 600", "raise it to ₹600", "budget is now 600", "600 tak chalega"):
+        assert intent.update_constraints(state, raised)["max_total"] == 600, raised
+    assert intent.update_constraints(state, "limit it to 20 minutes")["max_total"] == 300
+
+
+@pytest.mark.parametrize(
+    "message,expected",
+    [
+        ("new limit is 600", True),
+        ("ok, limit 600", True),
+        ("no limit", True),
+        ("600 tak chalega", True),
+        ("a dosa under 300", False),
+        ("make it two", False),
+        ("limit 600 and add a lassi", False),
+    ],
+)
+def test_limit_only_messages(message, expected):
+    assert intent.states_only_a_limit(message) is expected
     assert intent.update_constraints(None, "non veg biryani")["request_diet"] is None
