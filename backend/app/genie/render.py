@@ -100,10 +100,18 @@ def cart_change_text(before: dict, after: dict, hinglish: bool) -> str:
         if hinglish
         else ("Added", "Removed", "Quantity now", "Still in your cart")
     )
+    # Two listings can share a name, so "added X, removed X" is really a change of version.
+    same = {i["name"] for i in added} & {i["name"] for i in removed}
+    switched = [i for i in added if i["name"] in same]
+    added = [i for i in added if i["name"] not in same]
+    removed = [i for i in removed if i["name"] not in same]
     parts = [
         f"{label}: {listed(items)}." for label, items in zip(labels, (added, removed, updated, kept)) if items
     ]
-    if not (added or removed or updated):
+    if switched:
+        label = "Doosra version liya" if hinglish else "Switched to another version of"
+        parts.insert(0, f"{label}: {listed(switched)}.")
+    if not (added or removed or updated or switched):
         parts.insert(0, "Cart mein kuch nahi badla." if hinglish else "Your cart has not changed.")
     return " ".join(parts)
 
@@ -114,25 +122,12 @@ def over_limit_text(total: int, limit: int, hinglish: bool) -> str:
     return f"The total is ₹{total}, above your ₹{limit} limit."
 
 
-def options_text(restaurant: str, options: list[dict], replacing: Optional[str], hinglish: bool) -> str:
-    lines = "\n".join(f"{n}. {o['name']} — ₹{o['price']}" for n, o in enumerate(options, 1))
-    if hinglish:
-        ask = f"{replacing} ki jagah kaunsa chahiye?" if replacing else "Kaunsa add karun?"
-        return (
-            f"**{restaurant}** ke aur options:\n\n{lines}\n\n{ask} Number ya naam batao, "
-            "ya cart waise hi rakhne ke liye 'no' bolo."
-        )
-    ask = f"Which one would you like instead of {replacing}?" if replacing else "Which one should I add?"
-    return (
-        f"Other options at **{restaurant}**:\n\n{lines}\n\n{ask} Reply with the number or name, "
-        "or 'no' to keep your cart. I haven't changed anything."
+def question_text(question: str, dishes: list[dict]) -> str:
+    """The model's question, with the dishes to choose from written by code."""
+    lines = "\n".join(
+        f"{n}. {d['name']} — ₹{d['price']} · spice {d['spice_level']}/5" for n, d in enumerate(dishes, 1)
     )
-
-
-def which_option_text(hinglish: bool) -> str:
-    if hinglish:
-        return "Kaunsa? Number ya naam batao, ya cart waise hi rakhne ke liye 'no' bolo."
-    return "Which one? Reply with the number or name, or 'no' to keep your cart."
+    return f"{question.strip()}\n\n{lines}".strip()
 
 
 def preview_failed_text(error: dict, hinglish: bool, cart: Optional[dict] = None) -> str:

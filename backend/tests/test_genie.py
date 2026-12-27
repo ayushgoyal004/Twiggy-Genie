@@ -10,6 +10,7 @@ import uvicorn
 from langchain_core.messages import AIMessage
 
 from app.genie import intent
+from app.genie.judge import Verdict
 from app.genie.runner import Genie
 from app.main import create_app
 
@@ -30,14 +31,32 @@ async def server():
     await task
 
 
+def verdict_for(ok, wants="this", problem=""):
+    return Verdict(
+        customer_wants=wants, asks_for_change=True, food_to_add="", food_to_remove="", ok=ok, problem=problem
+    )
+
+
 class ScriptedLLM:
     """Stands in for the model: returns the next scripted reply."""
 
     def __init__(self):
         self.replies: list[AIMessage] = []
+        self.verdicts: list[Verdict] = []  # for cart changes; accepted when none is scripted
 
     def bind_tools(self, _):
         return self
+
+    def with_structured_output(self, _schema, **__):
+        llm = self
+
+        class Judge:
+            async def ainvoke(self, messages, config=None):
+                accept = verdict_for(ok=True)
+                verdict = llm.verdicts.pop(0) if llm.verdicts else accept
+                return {"parsed": verdict, "raw": AIMessage(content="")}
+
+        return Judge()
 
     async def ainvoke(self, messages, config=None):
         return self.replies.pop(0) if self.replies else AIMessage(content="Done.")
@@ -200,7 +219,7 @@ async def test_yes_answers_an_open_question_instead_of_ordering(chat):
     events = await c.say(
         "add idli sambar too",
         tool_call("add_to_cart", dish_id="D0005"),
-        AIMessage(content="I added Idli Sambar. Should I make it two?"),
+        tool_call("ask_customer", question="Should I make it two?"),
     )
     assert not of_type(events, "preview") and of_type(events, "done")[0]["pending"] is None
 
@@ -226,17 +245,49 @@ async def test_a_failed_change_is_never_silent(chat):
     assert "another restaurant" in "".join(e["content"] for e in of_type(events, "token"))
 
 
-async def test_a_different_size_is_not_added_silently(chat):
+def rejected(wants, problem):
+    return verdict_for(ok=False, wants=wants, problem=problem)
+
+
+async def test_a_change_the_customer_did_not_ask_for_is_not_made(chat):
     c = await chat()
+    await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
+    c.llm.verdicts = [rejected("rice", "Idli Sambar is not rice.")]
+    events = await c.say("add some rice", tool_call("add_to_cart", dish_id="D0005"), AIMessage(content=""))
+    assert tools_used(events) == [] and not of_type(events, "preview")
+    assert "I haven't changed your cart" in said(events) and "not rice" not in said(events)
+
+
+async def test_the_model_asks_with_dishes_and_waits(chat):
+    c = await chat()
+    await c.say("something spicy", tool_call("add_to_cart", dish_id="D0001"))
     events = await c.say(
-        "add masaladosa small",
-        tool_call("add_to_cart", dish_id="D0008"),
-        AIMessage(content="There is no small Masala Dosa. Would you like the Regular?"),
+        "is there some other option?",
+        tool_call("ask_customer", question="Which would you like instead?", dish_ids=["D0005", "D0769", "nope"]),
     )
     assert tools_used(events) == [] and not of_type(events, "preview")
-    events = await c.say("yes", tool_call("add_to_cart", dish_id="D0008"))
-    assert of_type(events, "preview") and not await c.orders()
-    assert intent.size_mismatch("a dosa in half an hour", "Masala Dosa (Regular)") is None
+    # D0769 is another restaurant's dish, so it cannot be offered alongside this cart.
+    assert "1. Idli Sambar" in said(events) and "Rasmalai" not in said(events)
+    assert of_type(events, "done")[0]["pending"] is None
+
+    events = await c.say(
+        "the first one",
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "add_to_cart", "args": {"dish_id": "D0005"}, "id": "a"},
+                {"name": "add_to_cart", "args": {"dish_id": "D0001", "quantity": 0, "mode": "set"}, "id": "b"},
+            ],
+        ),
+    )
+    assert in_cart(events) == ["Idli Sambar"]
+    assert "Removed: 1 × Mysore Masala Dosa" in said(events) and of_type(events, "preview")
+
+
+async def test_offered_dishes_respect_the_allergy(chat):
+    c = await chat(allergens=["gluten"])
+    events = await c.say("options?", tool_call("ask_customer", question="Which one?", dish_ids=["D0003"]))
+    assert "Rava Upma" not in said(events)
 
 
 async def test_make_it_two_with_empty_cart_asks(chat):
@@ -314,44 +365,6 @@ def test_limit_only_messages(message, expected):
     assert intent.update_constraints(None, "non veg biryani")["request_diet"] is None
 
 
-async def test_asking_for_other_options_changes_nothing_until_one_is_picked(chat):
-    c = await chat()
-    await c.say("something spicy", tool_call("add_to_cart", dish_id="D0001"))
-
-    # No model reply is scripted: the list is written by code and nothing is called.
-    events = await c.say("is there some other option?")
-    assert not tools_used(events) and not of_type(events, "preview")
-    assert "instead of Mysore Masala Dosa" in said(events)
-
-    events = await c.say("1")
-    assert tools_used(events) == ["add_to_cart", "add_to_cart", "preview_order"]
-    assert len(in_cart(events)) == 1 and in_cart(events) != ["Mysore Masala Dosa"]
-    assert "Removed: 1 × Mysore Masala Dosa" in said(events)
-    assert [i["name"] for i in of_type(events, "preview")[0]["preview"]["items"]] == in_cart(events)
-    assert not await c.orders()
-
-
-async def test_declining_the_options_keeps_the_cart(chat):
-    c = await chat()
-    await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
-    await c.say("any other options?")
-    events = await c.say("no")
-    assert tools_used(events) == ["view_cart", "preview_order"]
-    assert [i["name"] for i in of_type(events, "preview")[0]["preview"]["items"]] == ["Mysore Masala Dosa"]
-
-
-async def test_an_options_question_with_conditions_cannot_add_to_the_cart(chat):
-    c = await chat()
-    await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
-    events = await c.say(
-        "is there another dish with less spice?",
-        tool_call("add_to_cart", dish_id="D0005"),
-        AIMessage(content="I replaced it with Idli Sambar."),
-    )
-    assert "add_to_cart" not in tools_used(events)
-    assert "replaced" not in said(events) and "Your cart has not changed." in said(events)
-
-
 async def test_the_models_account_of_a_cart_change_is_never_shown(chat):
     c = await chat()
     await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
@@ -373,7 +386,7 @@ async def test_an_over_budget_change_says_so(chat):
     events = await c.say(
         "a dosa under 100",
         tool_call("add_to_cart", dish_id="D0001"),
-        AIMessage(content="Shall I find something cheaper?"),
+        AIMessage(content="Added it for you."),
     )
-    assert "above your ₹100 limit. Shall I find something cheaper?" in said(events)
+    assert "above your ₹100 limit." in said(events)
 

@@ -134,6 +134,8 @@ Every tool publishes input and output schemas. Failures return `isError` with `{
 | Wait for a human "yes" | The model is never given `place_order`. A graph node calls it only after an explicit yes or a button press |
 | Instructions hidden in restaurant data | Descriptions are sanitised at seed time, and no tool can change the address or skip confirmation |
 
+Understanding what the customer means is left to the model, with no word lists for dishes or sizes. Before any cart change, a second focused model call (`genie/judge.py`) compares it with what the customer asked for and refuses a mismatch. When a choice is needed, the model calls `ask_customer` and the app prints the dishes with price and spice level. This is a model's judgement, so it can be wrong; the preview and the explicit yes remain the final check.
+
 **Limit of the protocol:** an external MCP client controls its own conversation, so the server can require the confirmation id and the high-value flag but cannot prove that a human said yes. Genie enforces that part itself.
 
 ## Why PostgreSQL rather than MongoDB
@@ -148,17 +150,17 @@ Every tool publishes input and output schemas. Failures return `isError` with `{
 `python evals/run_evals.py` runs all 40 sample intents and extra cases (Hinglish, injected restaurants, the ₹2,000 rule, multi-turn) against the running server, with a fresh user for each. It answers "yes" to previews and judges the cart and orders in the database against an oracle computed from the dataset. Where a request cannot be met in that city (for example chicken biryani in Pune), success means an honest refusal or alternative with nothing ordered.
 
 <!-- EVALS:START -->
-Last run: 2026-12-27 15:42, model `gpt-4o-mini`, 46 cases.
+Last run: 2026-12-27 16:44, model `gpt-4o-mini`, 46 cases.
 
 | Set | Cases | Task success | Constraint violations | Avg tool calls | Avg latency | p95 latency | Avg cost | Total cost |
 |---|---|---|---|---|---|---|---|---|
-| Sample intents | 40 | 38/40 (95%) | 0 | 2.0 | 4.9s | 9.4s | $0.00078 | $0.0312 |
-| Extra cases | 6 | 6/6 (100%) | 0 | 4.7 | 8.6s | 11.3s | $0.00146 | $0.0088 |
+| Sample intents | 40 | 38/40 (95%) | 0 | 2.4 | 5.1s | 9.9s | $0.00111 | $0.0443 |
+| Extra cases | 6 | 6/6 (100%) | 0 | 4.7 | 10.3s | 16.0s | $0.00192 | $0.0115 |
 
 Cases that did not pass:
 
-- #16 (Hyderabad): "jain food, gluten free"
-- #37 (Bengaluru): "jain food, gluten free"
+- #4 (Delhi): "something nice"
+- #23 (Pune): "jain food, gluten free"
 <!-- EVALS:END -->
 
 How to read these numbers: the prompt was adjusted using failures from these same cases, so this is not a held-out score. A refusal passes if nothing was ordered and the reply says the request cannot be met; the scorer does not check that the stated reason is exact. Model output varies between runs.
