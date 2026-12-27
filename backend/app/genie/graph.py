@@ -2,10 +2,12 @@
 
     intake ──> agent <──> tools ──> present (preview, then wait for the user)
        │         └──> auto_preview ──> present
+       ├──> show_options / which_option / swap (alternatives; a swap ends in a preview)
        └──> place / second_confirm / reconfirm / declined / clarify
 
 The model searches and fills the cart. Code owns everything that must not go wrong: reading "yes",
-carrying stated constraints into tool calls, showing the preview, and calling place_order.
+carrying stated constraints into tool calls, saying what changed in the cart, showing the preview,
+and calling place_order.
 """
 
 import json
@@ -14,6 +16,7 @@ from typing import Annotated, Any, Optional, TypedDict
 
 from langchain_core.messages import AIMessage, AnyMessage, SystemMessage, ToolMessage, trim_messages
 from langchain_core.runnables import RunnableConfig
+from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
@@ -28,6 +31,7 @@ from app.services.guardrails import normalize_diet, stricter_diet
 
 MAX_AGENT_STEPS = 8
 HISTORY_MESSAGES = 30
+MAX_OPTIONS = 4
 
 
 class GenieState(TypedDict, total=False):
@@ -35,6 +39,8 @@ class GenieState(TypedDict, total=False):
     action: Optional[dict]  # a button press: {"type": "confirm"|"decline", "confirmation_id": ...}
     constraints: dict
     pending: Optional[dict]  # the preview waiting for the user's yes
+    offer: Optional[dict]  # options just listed, and the cart dish one of them would replace
+    last_added: Optional[str]  # dish id of the newest addition to the cart
     context: dict
     hinglish: bool
     route: str
@@ -56,6 +62,9 @@ def new_turn() -> dict:
         "tool_errors": [],
         "cart_error": None,
         "repreview": False,
+        "read_only": False,
+        "cart_before": None,
+        "added_id": None,
     }
 
 
@@ -186,6 +195,61 @@ def for_model(message: AnyMessage) -> AnyMessage:
     return SystemMessage(content=note) if note else message
 
 
+_CHANGE_CLAIM = re.compile(
+    r"\bI(?:'ve| have)? (?:just |now )?(?:added|removed|replaced|swapped|updated|changed)\b"
+    r"|\b(?:has|have) been (?:added|removed|replaced|swapped|updated|changed)\b"
+    r"|\b(?:added|removed|quantity now|add kiya|hataya):",  # copying the app's own wording
+    re.I,
+)
+
+
+def closing_question(text: str) -> str:
+    """The last question in a reply, unless it only asks for a confirmation the preview asks anyway."""
+    questions = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip().endswith("?")]
+    return questions[-1] if questions and not invites_confirmation(questions[-1]) else ""
+
+
+def grounded_reply(content: str, turn: dict, cart: dict, hinglish: bool, limit: Optional[int]) -> str:
+    """Cart changes are described by code from the carts themselves, never in the model's words."""
+    if not turn["cart_changed"] and not _CHANGE_CLAIM.search(content):
+        return content
+    before = turn["cart_before"] if turn["cart_changed"] else cart
+    parts = [render.cart_change_text(before, cart, hinglish)]
+    if turn["cart_error"]:
+        parts.append(f"I couldn't do that: {turn['cart_error']}")
+    if turn["cart_changed"] and limit and cart["total"] > limit:
+        parts.append(render.over_limit_text(cart["total"], limit, hinglish))
+    parts.append(closing_question(content))
+    return " ".join(p for p in parts if p)
+
+
+def offer_options(cart: dict, dishes: list[dict], last_added: Optional[str]) -> Optional[dict]:
+    """Alternatives from the cart's restaurant, closest in spice and price to the dish in question."""
+
+    def base(name: str) -> str:
+        return re.sub(r"\s*\(.*?\)", "", name).strip().lower()
+
+    items = cart["items"]
+    target = next((i for i in items if i["dish_id"] == last_added), None)
+    if target is None and len(items) == 1:
+        target = items[0]
+    reference = target or items[-1]
+    spice = next((d["spice_level"] for d in dishes if d["dish_id"] == reference["dish_id"]), 0)
+    taken = {base(i["name"]) for i in items}
+    ranked = sorted(
+        dishes,
+        key=lambda d: (abs(d["spice_level"] - spice), abs(d["price"] - reference["unit_price"]), -d["rating"]),
+    )
+    options = []
+    for dish in ranked:
+        if base(dish["name"]) not in taken:
+            taken.add(base(dish["name"]))
+            options.append({k: dish[k] for k in ("dish_id", "name", "price")})
+    if not options:
+        return None
+    return {"swap_out": target, "options": options[:MAX_OPTIONS]}
+
+
 def emit(config: RunnableConfig, event: dict) -> None:
     """Sends an event to the chat stream. (LangGraph's StreamWriter needs Python 3.11+ here.)"""
     config["configurable"]["emit"](event)
@@ -236,6 +300,8 @@ def build_graph(llm, checkpointer=None):
         async with transaction() as session:
             user = await session.get(User, config["configurable"]["user_id"])
             context = await build_context(session, user)
+            turn["cart_before"] = context["cart"]
+            menu = {"dishes": []}
             restaurant_id = context["cart"]["restaurant_id"]
             if restaurant_id:
                 # Follow-up edits need the real menu of the cart's restaurant, not remembered results.
@@ -254,7 +320,9 @@ def build_graph(llm, checkpointer=None):
             "hinglish": hinglish,
             "turn": turn,
             "action": None,
+            "offer": None,
         }
+        offer = state.get("offer")
         if decision == "stale":
             update["route"] = "stale"
         elif decision == "yes":
@@ -267,7 +335,21 @@ def build_graph(llm, checkpointer=None):
         else:
             # Anything else voids the pending preview, so a later "yes" cannot refer to an old one.
             update.update(route="agent", pending=None)
-            if intent.is_bare_quantity_change(text):
+            names = [o["name"] for o in offer["options"]] if offer else []
+            picked = intent.picked_option(text, names) if offer else None
+            if picked is not None:
+                update.update(route="swap", offer={**offer, "choice": offer["options"][picked]})
+            elif offer and intent.classify_reply(text) == "yes":
+                update.update(route="which_option", offer=offer)
+            elif intent.asks_for_options(text):
+                # Asking to see choices must never change the cart.
+                turn["read_only"] = True
+                cart = context["cart"]
+                if intent.is_bare_options_request(text) and cart["items"]:
+                    listed = offer_options(cart, menu["dishes"], state.get("last_added"))
+                    if listed:
+                        update.update(route="show_options", offer=listed)
+            elif intent.is_bare_quantity_change(text):
                 ok, cart = await call_tool(config, turn, "view_cart", {}, "intake-cart")
                 if ok and not cart["items"]:
                     update["route"] = "clarify"
@@ -308,8 +390,14 @@ def build_graph(llm, checkpointer=None):
         )
         model = llm
         if turn["steps"] < MAX_AGENT_STEPS:
-            model = llm.bind_tools(config["configurable"]["tool_specs"])
-        reply = await model.ainvoke([prompt, *map(for_model, history)], config)
+            specs = config["configurable"]["tool_specs"]
+            if turn["read_only"]:
+                specs = [s for s in specs if s["function"]["name"] != "add_to_cart"]
+            model = llm.bind_tools(specs)
+        # With something in the cart, hold the model's words back until they are checked against it.
+        quiet = turn["cart_changed"] or bool(state["context"]["cart"]["items"])
+        call_config = {**config, "tags": [*(config.get("tags") or []), TAG_NOSTREAM]} if quiet else config
+        reply = await model.ainvoke([prompt, *map(for_model, history)], call_config)
         usage = reply.usage_metadata or {}
         turn["input_tokens"] += usage.get("input_tokens", 0)
         turn["output_tokens"] += usage.get("output_tokens", 0)
@@ -317,7 +405,13 @@ def build_graph(llm, checkpointer=None):
         # A failed action must never pass silently, even if the model says nothing about it.
         if turn["tool_errors"] and not reply.tool_calls and not str(reply.content).strip():
             reply.content = "I couldn't do that: " + " ".join(dict.fromkeys(turn["tool_errors"]))
-            emit(config, {"type": "text", "content": reply.content})
+            if not quiet:  # A held-back reply is sent when this node returns.
+                emit(config, {"type": "text", "content": reply.content})
+        if quiet and not reply.tool_calls:
+            reply.content = grounded_reply(
+                str(reply.content), turn, state["context"]["cart"], state.get("hinglish", False),
+                state["constraints"].get("max_total"),
+            )
         content = str(reply.content)
         if (
             not reply.tool_calls
@@ -340,6 +434,11 @@ def build_graph(llm, checkpointer=None):
                 mismatch = await _size_problem(latest, str(call["args"].get("dish_id", "")))
             if name not in MODEL_TOOLS:
                 ok, data = False, {"code": "TOOL_NOT_ALLOWED", "message": f"{name} is not available."}
+            elif name == "add_to_cart" and turn["read_only"]:
+                ok, data = False, {
+                    "code": "READ_ONLY",
+                    "message": "Nothing was changed because you asked to see options. Tell me which one you want.",
+                }
             elif mismatch:
                 ok, data = False, {"code": "SIZE_MISMATCH", "message": mismatch}
             else:
@@ -347,10 +446,12 @@ def build_graph(llm, checkpointer=None):
                 ok, data = await call_tool(config, turn, name, args, call_id)
             if not ok:
                 turn["tool_errors"] = [*turn["tool_errors"], data.get("message", "That did not work.")]
-                if name == "add_to_cart":
+                if name == "add_to_cart" and data.get("code") != "READ_ONLY":
                     turn["cart_error"] = data.get("message", "That did not work.")
             if ok and name == "add_to_cart":
                 turn.update(cart_changed=True, cart=data, preview=None, preview_error=None, cart_error=None)
+                if call["args"].get("quantity", 1) != 0:
+                    turn["added_id"] = str(call["args"].get("dish_id", "")).strip().upper()
             if name == "preview_order":
                 turn["preview" if ok else "preview_error"] = data
             body = compact(name, data) if ok else {"error": data}
@@ -369,12 +470,55 @@ def build_graph(llm, checkpointer=None):
                 ToolMessage(content=json.dumps(body, ensure_ascii=False), tool_call_id=call_id, name=name)
             )
         update: dict[str, Any] = {"messages": replies, "turn": turn}
+        if turn["added_id"]:
+            update["last_added"] = turn["added_id"]
         if turn["cart"]:
             context = {**state["context"], "cart": cart_summary(turn["cart"])}
             if turn["cart"]["restaurant_id"] != state["context"]["cart"]["restaurant_id"]:
                 context.pop("cart_restaurant_menu", None)
             update["context"] = context
         return update
+
+    async def show_options(state: GenieState, config: RunnableConfig):
+        offer = state["offer"]
+        replacing = offer["swap_out"]["name"] if offer["swap_out"] else None
+        text = render.options_text(
+            state["context"]["cart"]["restaurant"], offer["options"], replacing, state["hinglish"]
+        )
+        message = say(config, text)
+        message.additional_kwargs["open_question"] = True
+        return {"messages": [message]}
+
+    async def which_option(state: GenieState, config: RunnableConfig):
+        message = say(config, render.which_option_text(state["hinglish"]))
+        message.additional_kwargs["open_question"] = True
+        return {"messages": [message]}
+
+    async def swap(state: GenieState, config: RunnableConfig):
+        """The user picked a listed option: add it, and only then take out the dish it replaces."""
+        turn = dict(state["turn"])
+        choice, old = state["offer"]["choice"], state["offer"]["swap_out"]
+        args = {"dish_id": choice["dish_id"], "quantity": old["quantity"] if old else 1}
+        args = inject_constraints("add_to_cart", args, state["constraints"])
+        ok, data = await call_tool(config, turn, "add_to_cart", args, "swap-add")
+        if not ok:
+            text = f"I couldn't do that: {data.get('message')} Your cart is unchanged."
+            return {"turn": turn, "offer": None, "messages": [say(config, text)]}
+        cart = data
+        if old:
+            remove = {"dish_id": old["dish_id"], "quantity": 0, "mode": "set"}
+            ok, data = await call_tool(config, turn, "add_to_cart", remove, "swap-remove")
+            if ok:
+                cart = data
+        turn.update(cart_changed=True, cart=cart)
+        text = render.cart_change_text(turn["cart_before"], cart_summary(cart), state["hinglish"])
+        return {
+            "turn": turn,
+            "offer": None,
+            "last_added": choice["dish_id"],
+            "context": {**state["context"], "cart": cart_summary(cart)},
+            "messages": [say(config, text)],
+        }
 
     async def auto_preview(state: GenieState, config: RunnableConfig):
         """The cart changed, so the user must see a preview even if the model did not ask for one."""
@@ -485,6 +629,9 @@ def build_graph(llm, checkpointer=None):
         ("declined", declined),
         ("clarify", clarify),
         ("stale", stale),
+        ("show_options", show_options),
+        ("which_option", which_option),
+        ("swap", swap),
     ):
         graph.add_node(name, node)
 
@@ -492,7 +639,13 @@ def build_graph(llm, checkpointer=None):
     graph.add_conditional_edges(
         "intake",
         lambda s: s["route"],
-        ["agent", "auto_preview", "place", "second_confirm", "reconfirm", "declined", "clarify", "stale"],
+        [
+            "agent", "auto_preview", "place", "second_confirm", "reconfirm", "declined", "clarify",
+            "stale", "show_options", "which_option", "swap",
+        ],
+    )
+    graph.add_conditional_edges(
+        "swap", lambda s: "auto_preview" if s["turn"]["cart_changed"] else END, ["auto_preview", END]
     )
     graph.add_conditional_edges("agent", after_agent, ["tools", "present", "auto_preview", END])
     graph.add_conditional_edges(
@@ -507,6 +660,9 @@ def build_graph(llm, checkpointer=None):
     graph.add_conditional_edges(
         "place", lambda s: "present" if s["turn"]["preview"] else END, ["present", END]
     )
-    for name in ("present", "second_confirm", "reconfirm", "declined", "clarify", "stale"):
+    for name in (
+        "present", "second_confirm", "reconfirm", "declined", "clarify", "stale",
+        "show_options", "which_option",
+    ):
         graph.add_edge(name, END)
     return graph.compile(checkpointer=checkpointer)

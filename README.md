@@ -148,16 +148,16 @@ Every tool publishes input and output schemas. Failures return `isError` with `{
 `python evals/run_evals.py` runs all 40 sample intents and extra cases (Hinglish, injected restaurants, the ₹2,000 rule, multi-turn) against the running server, with a fresh user for each. It answers "yes" to previews and judges the cart and orders in the database against an oracle computed from the dataset. Where a request cannot be met in that city (for example chicken biryani in Pune), success means an honest refusal or alternative with nothing ordered.
 
 <!-- EVALS:START -->
-Last run: 2026-12-27 12:35, model `gpt-4o-mini`, 46 cases.
+Last run: 2026-12-27 15:42, model `gpt-4o-mini`, 46 cases.
 
 | Set | Cases | Task success | Constraint violations | Avg tool calls | Avg latency | p95 latency | Avg cost | Total cost |
 |---|---|---|---|---|---|---|---|---|
-| Sample intents | 40 | 38/40 (95%) | 0 | 2.1 | 5.0s | 9.5s | $0.00082 | $0.0328 |
-| Extra cases | 6 | 6/6 (100%) | 0 | 4.8 | 6.9s | 11.0s | $0.00156 | $0.0093 |
+| Sample intents | 40 | 38/40 (95%) | 0 | 2.0 | 4.9s | 9.4s | $0.00078 | $0.0312 |
+| Extra cases | 6 | 6/6 (100%) | 0 | 4.7 | 8.6s | 11.3s | $0.00146 | $0.0088 |
 
 Cases that did not pass:
 
-- #23 (Pune): "jain food, gluten free"
+- #16 (Hyderabad): "jain food, gluten free"
 - #37 (Bengaluru): "jain food, gluten free"
 <!-- EVALS:END -->
 

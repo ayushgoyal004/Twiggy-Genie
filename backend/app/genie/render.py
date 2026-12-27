@@ -83,6 +83,58 @@ def clarify_empty_cart_text(hinglish: bool) -> str:
     return "Your cart is empty. Which dish would you like two of?"
 
 
+def cart_change_text(before: dict, after: dict, hinglish: bool) -> str:
+    """What actually changed, worked out from the two carts so the chat cannot misstate it."""
+    old = {i["dish_id"]: i for i in before["items"]}
+    new = {i["dish_id"]: i for i in after["items"]}
+
+    def listed(items) -> str:
+        return ", ".join(f"{i['quantity']} × {i['name']}" for i in items)
+
+    added = [i for k, i in new.items() if k not in old]
+    removed = [i for k, i in old.items() if k not in new]
+    updated = [i for k, i in new.items() if k in old and old[k]["quantity"] != i["quantity"]]
+    kept = [i for k, i in new.items() if k in old and old[k]["quantity"] == i["quantity"]]
+    labels = (
+        ("Cart mein add kiya", "Hataya", "Quantity badli", "Pehle jaisa")
+        if hinglish
+        else ("Added", "Removed", "Quantity now", "Still in your cart")
+    )
+    parts = [
+        f"{label}: {listed(items)}." for label, items in zip(labels, (added, removed, updated, kept)) if items
+    ]
+    if not (added or removed or updated):
+        parts.insert(0, "Cart mein kuch nahi badla." if hinglish else "Your cart has not changed.")
+    return " ".join(parts)
+
+
+def over_limit_text(total: int, limit: int, hinglish: bool) -> str:
+    if hinglish:
+        return f"Total ₹{total} hai, jo aapki ₹{limit} limit se zyada hai."
+    return f"The total is ₹{total}, above your ₹{limit} limit."
+
+
+def options_text(restaurant: str, options: list[dict], replacing: Optional[str], hinglish: bool) -> str:
+    lines = "\n".join(f"{n}. {o['name']} — ₹{o['price']}" for n, o in enumerate(options, 1))
+    if hinglish:
+        ask = f"{replacing} ki jagah kaunsa chahiye?" if replacing else "Kaunsa add karun?"
+        return (
+            f"**{restaurant}** ke aur options:\n\n{lines}\n\n{ask} Number ya naam batao, "
+            "ya cart waise hi rakhne ke liye 'no' bolo."
+        )
+    ask = f"Which one would you like instead of {replacing}?" if replacing else "Which one should I add?"
+    return (
+        f"Other options at **{restaurant}**:\n\n{lines}\n\n{ask} Reply with the number or name, "
+        "or 'no' to keep your cart. I haven't changed anything."
+    )
+
+
+def which_option_text(hinglish: bool) -> str:
+    if hinglish:
+        return "Kaunsa? Number ya naam batao, ya cart waise hi rakhne ke liye 'no' bolo."
+    return "Which one? Reply with the number or name, or 'no' to keep your cart."
+
+
 def preview_failed_text(error: dict, hinglish: bool, cart: Optional[dict] = None) -> str:
     if error.get("code") == "OVER_BUDGET":
         total = error.get("details", {}).get("total")

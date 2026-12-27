@@ -95,6 +95,15 @@ def tools_used(events):
     return [e["name"] for e in of_type(events, "tool_start")]
 
 
+def said(events):
+    """Everything the chat showed as words, whether it was streamed or written by code."""
+    return " ".join(e["content"] for e in events if e["type"] in ("text", "token"))
+
+
+def in_cart(events):
+    return [i["name"] for i in of_type(events, "cart")[-1]["cart"]["items"]]
+
+
 async def test_order_only_after_yes(chat):
     c = await chat()
     events = await c.say("order a mysore masala dosa", tool_call("add_to_cart", dish_id="D0001"))
@@ -205,7 +214,7 @@ async def test_a_failed_change_is_never_silent(chat):
     await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
     # D0769 is from another restaurant, and the model says nothing about the failure.
     events = await c.say("add a rasmalai", tool_call("add_to_cart", dish_id="D0769"), AIMessage(content=""))
-    texts = " ".join(e["content"] for e in of_type(events, "text"))
+    texts = said(events)
     assert "couldn't do that" in texts and "One order comes from one restaurant" in texts
 
     events = await c.say(
@@ -303,3 +312,68 @@ def test_constraint_extraction():
 def test_limit_only_messages(message, expected):
     assert intent.states_only_a_limit(message) is expected
     assert intent.update_constraints(None, "non veg biryani")["request_diet"] is None
+
+
+async def test_asking_for_other_options_changes_nothing_until_one_is_picked(chat):
+    c = await chat()
+    await c.say("something spicy", tool_call("add_to_cart", dish_id="D0001"))
+
+    # No model reply is scripted: the list is written by code and nothing is called.
+    events = await c.say("is there some other option?")
+    assert not tools_used(events) and not of_type(events, "preview")
+    assert "instead of Mysore Masala Dosa" in said(events)
+
+    events = await c.say("1")
+    assert tools_used(events) == ["add_to_cart", "add_to_cart", "preview_order"]
+    assert len(in_cart(events)) == 1 and in_cart(events) != ["Mysore Masala Dosa"]
+    assert "Removed: 1 × Mysore Masala Dosa" in said(events)
+    assert [i["name"] for i in of_type(events, "preview")[0]["preview"]["items"]] == in_cart(events)
+    assert not await c.orders()
+
+
+async def test_declining_the_options_keeps_the_cart(chat):
+    c = await chat()
+    await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
+    await c.say("any other options?")
+    events = await c.say("no")
+    assert tools_used(events) == ["view_cart", "preview_order"]
+    assert [i["name"] for i in of_type(events, "preview")[0]["preview"]["items"]] == ["Mysore Masala Dosa"]
+
+
+async def test_an_options_question_with_conditions_cannot_add_to_the_cart(chat):
+    c = await chat()
+    await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
+    events = await c.say(
+        "is there another dish with less spice?",
+        tool_call("add_to_cart", dish_id="D0005"),
+        AIMessage(content="I replaced it with Idli Sambar."),
+    )
+    assert "add_to_cart" not in tools_used(events)
+    assert "replaced" not in said(events) and "Your cart has not changed." in said(events)
+
+
+async def test_the_models_account_of_a_cart_change_is_never_shown(chat):
+    c = await chat()
+    await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
+    events = await c.say(
+        "get idli sambar",
+        tool_call("add_to_cart", dish_id="D0005"),
+        AIMessage(content="I replaced the Mysore Masala Dosa with Idli Sambar."),
+    )
+    text = said(events)
+    assert "replaced" not in text
+    assert "Added: 1 × Idli Sambar" in text and "Still in your cart: 1 × Mysore Masala Dosa" in text
+
+    events = await c.say("thanks", AIMessage(content="Added: 1 × Rasmalai."))
+    assert "Rasmalai" not in said(events) and "Your cart has not changed." in said(events)
+
+
+async def test_an_over_budget_change_says_so(chat):
+    c = await chat()
+    events = await c.say(
+        "a dosa under 100",
+        tool_call("add_to_cart", dish_id="D0001"),
+        AIMessage(content="Shall I find something cheaper?"),
+    )
+    assert "above your ₹100 limit. Shall I find something cheaper?" in said(events)
+
