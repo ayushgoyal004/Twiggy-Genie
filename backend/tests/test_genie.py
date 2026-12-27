@@ -174,6 +174,62 @@ async def test_raising_the_limit_shows_the_cart_again(chat):
     assert len(await c.orders()) == 0
 
 
+async def test_yes_after_a_model_invitation_shows_a_real_preview(chat):
+    c = await chat()
+    await c.say("a dosa", tool_call("add_to_cart", dish_id="D0001"))
+    # An unrelated message voids the preview; the model then wrongly invites a confirmation.
+    await c.say("play music", AIMessage(content="Your cart has a dosa. Would you like to confirm this order?"))
+    events = await c.say("yes")
+    assert tools_used(events) == ["view_cart", "preview_order"]
+    assert of_type(events, "preview") and not await c.orders()
+
+
+async def test_yes_answers_an_open_question_instead_of_ordering(chat):
+    c = await chat()
+    await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
+    # The user asks for a change; the model changes the cart but then asks a question.
+    events = await c.say(
+        "add idli sambar too",
+        tool_call("add_to_cart", dish_id="D0005"),
+        AIMessage(content="I added Idli Sambar. Should I make it two?"),
+    )
+    assert not of_type(events, "preview") and of_type(events, "done")[0]["pending"] is None
+
+    events = await c.say("yes", AIMessage(content="Swapping it now."))
+    assert "place_order" not in tools_used(events)
+    assert not await c.orders()
+
+
+async def test_a_failed_change_is_never_silent(chat):
+    c = await chat()
+    await c.say("order a dosa", tool_call("add_to_cart", dish_id="D0001"))
+    # D0769 is from another restaurant, and the model says nothing about the failure.
+    events = await c.say("add a rasmalai", tool_call("add_to_cart", dish_id="D0769"), AIMessage(content=""))
+    texts = " ".join(e["content"] for e in of_type(events, "text"))
+    assert "couldn't do that" in texts and "One order comes from one restaurant" in texts
+
+    events = await c.say(
+        "add a rasmalai",
+        tool_call("add_to_cart", dish_id="D0769"),
+        tool_call("preview_order"),
+        AIMessage(content="That dish is from another restaurant."),
+    )
+    assert "another restaurant" in "".join(e["content"] for e in of_type(events, "token"))
+
+
+async def test_a_different_size_is_not_added_silently(chat):
+    c = await chat()
+    events = await c.say(
+        "add masaladosa small",
+        tool_call("add_to_cart", dish_id="D0008"),
+        AIMessage(content="There is no small Masala Dosa. Would you like the Regular?"),
+    )
+    assert tools_used(events) == [] and not of_type(events, "preview")
+    events = await c.say("yes", tool_call("add_to_cart", dish_id="D0008"))
+    assert of_type(events, "preview") and not await c.orders()
+    assert intent.size_mismatch("a dosa in half an hour", "Masala Dosa (Regular)") is None
+
+
 async def test_make_it_two_with_empty_cart_asks(chat):
     c = await chat()
     events = await c.say("make it two")

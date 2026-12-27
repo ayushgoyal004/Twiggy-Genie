@@ -9,6 +9,7 @@ carrying stated constraints into tool calls, showing the preview, and calling pl
 """
 
 import json
+import re
 from typing import Annotated, Any, Optional, TypedDict
 
 from langchain_core.messages import AIMessage, AnyMessage, SystemMessage, ToolMessage, trim_messages
@@ -20,8 +21,9 @@ from app.db import transaction
 from app.genie import intent, render
 from app.genie.mcp_client import MODEL_TOOLS, McpToolClient
 from app.genie.prompts import system_prompt
-from app.models import User
-from app.services.context import build_context
+from app.models import Dish, User
+from app.services import catalog
+from app.services.context import build_context, cart_summary
 from app.services.guardrails import normalize_diet, stricter_diet
 
 MAX_AGENT_STEPS = 8
@@ -51,6 +53,9 @@ def new_turn() -> dict:
         "preview": None,
         "preview_error": None,
         "order": None,
+        "tool_errors": [],
+        "cart_error": None,
+        "repreview": False,
     }
 
 
@@ -73,7 +78,10 @@ def inject_constraints(name: str, arguments: dict, constraints: dict) -> dict:
         tighter("max_price", constraints.get("max_total"))
         tighter("max_eta_minutes", constraints.get("max_eta_minutes"))
     if name == "preview_order":
-        tighter("max_total", constraints.get("max_total"))
+        # Only a limit the user stated is a hard limit; the profile budget is just a warning.
+        args.pop("max_total", None)
+        if constraints.get("max_total"):
+            args["max_total"] = constraints["max_total"]
     return args
 
 
@@ -119,6 +127,57 @@ def summarize(name: str, ok: bool, data: dict) -> str:
     if name == "preview_order":
         return f"preview ready, total ₹{data['total']}"
     return f"order {data.get('order_id')} is {data.get('status')}"
+
+
+_CONFIRM_INVITE = re.compile(
+    r"(?:confirm|place|proceed with|go ahead with) (?:the |this |your |my )?(?:current )?order\b"
+    r"|(?:confirm|proceed|go ahead)\s*$"
+    r"|order (?:place|confirm) kar",
+    re.I,
+)
+
+
+def invites_confirmation(text: str) -> bool:
+    """True if the closing question of a reply asks the user to confirm the order."""
+    if "?" not in text:
+        return False
+    question = re.split(r"[.!\n]", text[: text.rindex("?")])[-1]
+    return bool(_CONFIRM_INVITE.search(question))
+
+
+def last_reply(messages: list[AnyMessage]) -> Optional[AnyMessage]:
+    """The assistant's last message before the user's newest one."""
+    for message in reversed(messages[:-1]):
+        if isinstance(message, AIMessage) and message.content:
+            return message
+    return None
+
+
+def asked_to_confirm(messages: list[AnyMessage]) -> bool:
+    """True if the assistant's last message (before the user's newest) asked to confirm an order."""
+    message = last_reply(messages)
+    return message is not None and invites_confirmation(str(message.content))
+
+
+def open_question(messages: list[AnyMessage]) -> bool:
+    """True if the assistant's last message asked something while holding back the preview."""
+    message = last_reply(messages)
+    return message is not None and bool(message.additional_kwargs.get("open_question"))
+
+
+async def _size_problem(text: str, dish_id: str) -> Optional[str]:
+    """Stops the model from quietly adding a different size than the one the user named."""
+    if not re.search(r"\b(small|medium|half|regular|large|combo)\b", text, re.I):
+        return None
+    async with transaction() as session:
+        dish = await session.get(Dish, dish_id.strip().upper())
+    size = intent.size_mismatch(text, dish.name) if dish else None
+    if not size:
+        return None
+    return (
+        f"Not added: the user asked for {size}, but {dish.name} is a different size. Pick the {size} "
+        "one if the menu has it; otherwise tell the user which sizes exist and ask which they want."
+    )
 
 
 def for_model(message: AnyMessage) -> AnyMessage:
@@ -177,6 +236,17 @@ def build_graph(llm, checkpointer=None):
         async with transaction() as session:
             user = await session.get(User, config["configurable"]["user_id"])
             context = await build_context(session, user)
+            restaurant_id = context["cart"]["restaurant_id"]
+            if restaurant_id:
+                # Follow-up edits need the real menu of the cart's restaurant, not remembered results.
+                menu = await catalog.get_menu(
+                    session, user, restaurant_id, safe_only=True,
+                    diet=intent.effective_diet(constraints),
+                    exclude_allergens=constraints.get("exclude_allergens") or None,
+                )
+                context["cart_restaurant_menu"] = [
+                    f"{d['dish_id']} {d['name']} ₹{d['price']} spice {d['spice_level']}" for d in menu["dishes"]
+                ]
 
         update: dict[str, Any] = {
             "constraints": constraints,
@@ -201,12 +271,26 @@ def build_graph(llm, checkpointer=None):
                 ok, cart = await call_tool(config, turn, "view_cart", {}, "intake-cart")
                 if ok and not cart["items"]:
                     update["route"] = "clarify"
+            elif not pending and open_question(state["messages"]) and intent.classify_reply(text) == "no":
+                # Declining the model's suggestion leaves the cart as it was; offer that cart again.
+                ok, cart = await call_tool(config, turn, "view_cart", {}, "intake-cart")
+                if ok and cart["items"]:
+                    turn["cart"] = cart
+                    update["route"] = "auto_preview"
+            elif not pending and intent.classify_reply(text) == "yes" and asked_to_confirm(state["messages"]):
+                # The model invited a confirmation it cannot take. Show the real preview instead.
+                ok, cart = await call_tool(config, turn, "view_cart", {}, "intake-cart")
+                if ok and cart["items"]:
+                    turn["cart"] = cart
+                    update["route"] = "auto_preview"
             elif intent.states_only_a_limit(text):
                 # "new limit is 600": the cart is unchanged, so show the preview under the new limit.
                 ok, cart = await call_tool(config, turn, "view_cart", {}, "intake-cart")
                 if ok and cart["items"]:
                     turn["cart"] = cart
                     update["route"] = "auto_preview"
+            if update["route"] == "agent" and open_question(state["messages"]):
+                turn["repreview"] = True
         return update
 
     async def agent(state: GenieState, config: RunnableConfig):
@@ -230,21 +314,43 @@ def build_graph(llm, checkpointer=None):
         turn["input_tokens"] += usage.get("input_tokens", 0)
         turn["output_tokens"] += usage.get("output_tokens", 0)
         turn["cached_tokens"] += (usage.get("input_token_details") or {}).get("cache_read", 0)
+        # A failed action must never pass silently, even if the model says nothing about it.
+        if turn["tool_errors"] and not reply.tool_calls and not str(reply.content).strip():
+            reply.content = "I couldn't do that: " + " ".join(dict.fromkeys(turn["tool_errors"]))
+            emit(config, {"type": "text", "content": reply.content})
+        content = str(reply.content)
+        if (
+            not reply.tool_calls
+            and "?" in content
+            and not invites_confirmation(content)
+            and (turn["cart_changed"] or turn["preview"] or turn["repreview"] or state["context"]["cart"]["items"])
+        ):
+            reply.additional_kwargs["open_question"] = True
         return {"messages": [reply], "turn": turn}
 
     async def tools(state: GenieState, config: RunnableConfig):
         turn = dict(state["turn"])
         constraints = state["constraints"]
         replies = []
+        latest = next((str(m.content) for m in reversed(state["messages"]) if m.type == "human"), "")
         for call in state["messages"][-1].tool_calls:
             name, call_id = call["name"], call["id"]
+            mismatch = None
+            if name == "add_to_cart" and call["args"].get("quantity", 1) != 0:
+                mismatch = await _size_problem(latest, str(call["args"].get("dish_id", "")))
             if name not in MODEL_TOOLS:
                 ok, data = False, {"code": "TOOL_NOT_ALLOWED", "message": f"{name} is not available."}
+            elif mismatch:
+                ok, data = False, {"code": "SIZE_MISMATCH", "message": mismatch}
             else:
                 args = inject_constraints(name, call["args"], constraints)
                 ok, data = await call_tool(config, turn, name, args, call_id)
+            if not ok:
+                turn["tool_errors"] = [*turn["tool_errors"], data.get("message", "That did not work.")]
+                if name == "add_to_cart":
+                    turn["cart_error"] = data.get("message", "That did not work.")
             if ok and name == "add_to_cart":
-                turn.update(cart_changed=True, cart=data, preview=None, preview_error=None)
+                turn.update(cart_changed=True, cart=data, preview=None, preview_error=None, cart_error=None)
             if name == "preview_order":
                 turn["preview" if ok else "preview_error"] = data
             body = compact(name, data) if ok else {"error": data}
@@ -262,7 +368,13 @@ def build_graph(llm, checkpointer=None):
             replies.append(
                 ToolMessage(content=json.dumps(body, ensure_ascii=False), tool_call_id=call_id, name=name)
             )
-        return {"messages": replies, "turn": turn}
+        update: dict[str, Any] = {"messages": replies, "turn": turn}
+        if turn["cart"]:
+            context = {**state["context"], "cart": cart_summary(turn["cart"])}
+            if turn["cart"]["restaurant_id"] != state["context"]["cart"]["restaurant_id"]:
+                context.pop("cart_restaurant_menu", None)
+            update["context"] = context
+        return update
 
     async def auto_preview(state: GenieState, config: RunnableConfig):
         """The cart changed, so the user must see a preview even if the model did not ask for one."""
@@ -350,9 +462,13 @@ def build_graph(llm, checkpointer=None):
         if getattr(state["messages"][-1], "tool_calls", None):
             return "tools"
         turn = state["turn"]
+        last = state["messages"][-1]
+        # The model is waiting on an answer, so a "yes" must answer it, not place an order.
+        if last.additional_kwargs.get("open_question"):
+            return END
         if turn["preview"]:
             return "present"
-        if turn["cart_changed"] and not turn["preview_error"]:
+        if (turn["cart_changed"] or turn["repreview"]) and not turn["preview_error"]:
             return "auto_preview"
         return END
 
@@ -380,7 +496,10 @@ def build_graph(llm, checkpointer=None):
     )
     graph.add_conditional_edges("agent", after_agent, ["tools", "present", "auto_preview", END])
     graph.add_conditional_edges(
-        "tools", lambda s: "present" if s["turn"]["preview"] else "agent", ["present", "agent"]
+        "tools",
+        # After a failed cart change the model must explain before any preview is shown.
+        lambda s: "present" if s["turn"]["preview"] and not s["turn"]["cart_error"] else "agent",
+        ["present", "agent"],
     )
     graph.add_conditional_edges(
         "auto_preview", lambda s: "present" if s["turn"]["preview"] else END, ["present", END]

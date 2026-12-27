@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Order, User
+from app.services import cart as cart_service
 from app.services import eta
 
 log = logging.getLogger(__name__)
@@ -108,9 +109,24 @@ async def usual_order(session: AsyncSession, user: User) -> Optional[dict]:
     }
 
 
+def cart_summary(view: dict) -> dict:
+    """The cart with the ids the model needs to edit it."""
+    return {
+        "restaurant_id": view["restaurant_id"],
+        "restaurant": view["restaurant_name"],
+        "items": [
+            {k: i[k] for k in ("dish_id", "name", "quantity", "unit_price")} for i in view["items"]
+        ],
+        "total": view["total"],
+    }
+
+
 async def build_context(session: AsyncSession, user: User) -> dict:
     now = datetime.now(eta.IST)
+    view = await cart_service.cart_view(session, user)
     return {
+        # The live cart, read fresh every turn, so the latest request is not judged against stale history.
+        "cart": cart_summary(view),
         "profile": {
             "name": user.name,
             "city": user.city,

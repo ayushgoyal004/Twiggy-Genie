@@ -13,6 +13,7 @@ TEST_DATABASE_URL = os.getenv(
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ["SIMULATOR_ENABLED"] = "false"
 os.environ["ENFORCE_OPEN_HOURS"] = "false"
+os.environ["LANGSMITH_TRACING"] = "false"
 
 import asyncpg  # noqa: E402
 import pytest  # noqa: E402

@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -41,6 +42,12 @@ class Settings(BaseSettings):
     simulator_enabled: bool = True
     simulator_step_seconds: int = 20
 
+    # Optional. With a key, every Genie turn is traced in LangSmith.
+    langsmith_api_key: str = ""
+    langsmith_tracing: bool = True
+    langsmith_project: str = "twiggy-genie"
+    langsmith_endpoint: str = ""
+
     data_dir: str = str(ROOT_DIR / "data")
     frontend_dist: str = str(ROOT_DIR / "frontend" / "dist")
 
@@ -52,6 +59,24 @@ class Settings(BaseSettings):
         return self
 
 
+def configure_tracing(settings: Settings) -> bool:
+    """Turns on LangSmith tracing. LangChain reads these from the process environment, not from .env."""
+    if not (settings.langsmith_api_key and settings.langsmith_tracing):
+        return False
+    os.environ["LANGSMITH_TRACING"] = "true"
+    os.environ["LANGSMITH_API_KEY"] = settings.langsmith_api_key
+    os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
+    if settings.langsmith_endpoint:
+        os.environ["LANGSMITH_ENDPOINT"] = settings.langsmith_endpoint
+    # The LangSmith client caches environment lookups.
+    from langsmith.utils import get_env_var
+
+    get_env_var.cache_clear()
+    return True
+
+
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    configure_tracing(settings)
+    return settings

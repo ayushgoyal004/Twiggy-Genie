@@ -58,7 +58,10 @@ Use `python run.py` rather than calling `uvicorn` directly: on Windows it select
    - `DATABASE_URL`: the Neon string with `postgresql://` changed to `postgresql+asyncpg://` and everything from `?` removed
    - `PGSSLMODE`: `require`
    - `OPENAI_API_KEY`: your key
+   - Optional: `LANGSMITH_API_KEY`, and `LANGSMITH_PROJECT` if you do not want `twiggy-genie`
 4. Set the health check path to `/api/health` and deploy. Migrations and seeding run on startup.
+
+LangSmith tracing turns on only when `LANGSMITH_API_KEY` is set. `/api/health` then reports `"langsmith_tracing": true`. Traces include the chat messages, so do not put a key on a server whose chats you do not want stored in LangSmith.
 
 The order simulator stops querying when no order is in progress, so Neon can suspend while the app is unused.
 
@@ -145,12 +148,17 @@ Every tool publishes input and output schemas. Failures return `isError` with `{
 `python evals/run_evals.py` runs all 40 sample intents and extra cases (Hinglish, injected restaurants, the ₹2,000 rule, multi-turn) against the running server, with a fresh user for each. It answers "yes" to previews and judges the cart and orders in the database against an oracle computed from the dataset. Where a request cannot be met in that city (for example chicken biryani in Pune), success means an honest refusal or alternative with nothing ordered.
 
 <!-- EVALS:START -->
-Last run: 2026-12-24 18:05, model `gpt-4o-mini`, 46 cases.
+Last run: 2026-12-27 12:35, model `gpt-4o-mini`, 46 cases.
 
 | Set | Cases | Task success | Constraint violations | Avg tool calls | Avg latency | p95 latency | Avg cost | Total cost |
 |---|---|---|---|---|---|---|---|---|
-| Sample intents | 40 | 40/40 (100%) | 0 | 2.1 | 4.8s | 8.6s | $0.00059 | $0.0235 |
-| Extra cases | 6 | 6/6 (100%) | 0 | 4.8 | 8.3s | 15.6s | $0.00102 | $0.0061 |
+| Sample intents | 40 | 38/40 (95%) | 0 | 2.1 | 5.0s | 9.5s | $0.00082 | $0.0328 |
+| Extra cases | 6 | 6/6 (100%) | 0 | 4.8 | 6.9s | 11.0s | $0.00156 | $0.0093 |
+
+Cases that did not pass:
+
+- #23 (Pune): "jain food, gluten free"
+- #37 (Bengaluru): "jain food, gluten free"
 <!-- EVALS:END -->
 
 How to read these numbers: the prompt was adjusted using failures from these same cases, so this is not a held-out score. A refusal passes if nothing was ordered and the reply says the request cannot be met; the scorer does not check that the stated reason is exact. Model output varies between runs.

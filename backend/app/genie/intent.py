@@ -220,6 +220,24 @@ _MAKE_IT = re.compile(
 )
 
 
+_SIZE = re.compile(r"\b(small|medium|half|regular|large|combo)\b(?!\s+(?:an\s+)?hour)")
+
+
+def size_mismatch(text: str, dish_name: str) -> Optional[str]:
+    """The size the user asked for, if this dish is the one they named but comes in another size."""
+    lowered = text.lower()
+    sizes = set(_SIZE.findall(lowered))
+    if len(sizes) != 1:
+        return None
+    size = sizes.pop()
+    name = dish_name.lower()
+    if re.search(rf"\b{size}\b", name):
+        return None
+    base = re.sub(r"\(.*?\)", "", name)
+    words = [w for w in re.findall(r"[a-z]+", base) if len(w) > 3 and w not in ("veg", "with")]
+    return size if any(w in lowered for w in words) else None
+
+
 def is_bare_quantity_change(text: str) -> bool:
     return bool(_MAKE_IT.match(text.lower()))
 

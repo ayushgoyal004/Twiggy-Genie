@@ -70,7 +70,11 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     async def health():
-        return {"ok": True, "genie_configured": bool(settings.openai_api_key)}
+        return {
+            "ok": True,
+            "genie_configured": bool(settings.openai_api_key),
+            "langsmith_tracing": bool(settings.langsmith_api_key and settings.langsmith_tracing),
+        }
 
     for module in (auth, catalog, cart, orders, chat, group, suggestions, eval_api):
         app.include_router(module.router)
